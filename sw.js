@@ -1,4 +1,4 @@
-const C='diario-v3',F=['./','index.html','app.js','manifest.json','icon-192.png','icon-512.png'];
+const C='diario-v4',F=['./','index.html','app.js','manifest.json','icon-192.png','icon-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(F.map(u=>new Request(u,{cache:'reload'})))).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x.startsWith('diario-')&&x!==C).map(x=>caches.delete(x)))).then(()=>self.clients.claim())));
 // primero internet (para recibir cambios), sin conexión se usa la copia
