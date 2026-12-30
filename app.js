@@ -25,20 +25,6 @@ function merge(o){
   if(o.nota&&!day.nota.includes(o.nota))day.nota=(day.nota?day.nota+'\n':'')+o.nota;
   db.days[o.d]=day;
 }
-function importar(text){
-  // admite uno o varios bloques, con texto alrededor
-  const a=text.indexOf('['), b=text.indexOf('{');
-  let data;
-  try{
-    const arr=a>=0&&(b<0||a<b);
-    data=JSON.parse(text.slice(arr?a:b,text.lastIndexOf(arr?']':'}')+1));
-  }catch(e){return toast('No reconozco el código. Cópialo entero.')}
-  const list=Array.isArray(data)?data:[data];
-  if(!list.length||!list.every(validDay))return toast('El código tiene algún dato incorrecto');
-  list.forEach(merge);
-  if(save()){toast(list.length>1?list.length+' días guardados':'Día guardado');render()}
-}
-
 function stats(pref){
   const dates=Object.keys(db.days).filter(d=>d.startsWith(pref)).sort(), c={};
   for(const d of dates)for(const x of db.days[d].r){
@@ -68,23 +54,98 @@ function periodos(){
 const nombre=p=>p.length===4?'Año '+p:MESES[+p.slice(5)-1]+' '+p.slice(0,4);
 const selector=()=>`<select id="periodo" aria-label="Periodo">${periodos().map(p=>`<option value="${p}" ${p===periodo?'selected':''}>${nombre(p)}</option>`).join('')}</select>`;
 
-function instrucciones(){
-  return `Voy a contarte mi día para mi app "Mi Diario". Hoy es ${hoy()}. Respóndeme solo con un bloque de código JSON con este formato:
-{"d":"AAAA-MM-DD","r":[{"c":"Categoría","e":"emoji","n":1,"t":"detalle breve","v":null,"u":""}],"nota":"apunte del día"}
-Reglas: varios días = lista de bloques. "n" son las veces ese día (0 borra esa categoría ese día). "v" y "u" son una cantidad opcional (horas, km, o "nota" para la nota de un examen). Usa mis categorías y crea otras nuevas si lo que cuento no encaja: ${Object.keys(db.cats).join(', ')}. No inventes nada; si algo no está claro, pregúntame.
-Mi día:
-`;
+const norm=s=>s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+const REGLAS=[
+ ['Gimnasio','🏋️',/\b(gimnasio|gym|gim|pesas|entrenar|entrenado|entrene|entreno)\b/],
+ ['Cole','🏫',/\b(cole|colegio|instituto|insti|universidad|uni|a clase|en clase)\b/],
+ ['Exámenes','📝',/\b(examen|examenes|parcial|parciales)\b/],
+ ['Flexiones','💪',/\bflexion(es)?\b/],['Abdominales','🔥',/\babdominales\b/],
+ ['Sentadillas','🦵',/\bsentadillas?\b/],['Dominadas','🧗',/\bdominadas?\b/],
+ ['Correr','🏃',/\b(correr|corrido|corri|running)\b/],['Piscina','🏊',/\b(piscina|nadar|nadado|nade|natacion)\b/],
+ ['Bici','🚴',/\b(bici|bicicleta)\b/],['Fútbol','⚽',/\bfutbol\b/],
+ ['Estudiar','📚',/\b(estudiar|estudiado|estudie|estudiando)\b/],['Leer','📖',/\b(leer|leido|lei)\b/],
+ ['Trabajo','💼',/\b(trabajar|trabajado|trabaje|curro|currado)\b/],['Amigos','🧑‍🤝‍🧑',/\b(amigos|amigas|colegas)\b/]];
+const NUM={dos:2,tres:3,cuatro:4,cinco:5,seis:6,siete:7,ocho:8,nueve:9,diez:10,once:11,doce:12,quince:15,veinte:20,treinta:30,cuarenta:40,cincuenta:50,cien:100};
+function preparar(t){
+  return norm(t).replace(/\b[a-z]+\b/g,w=>Object.hasOwn(NUM,w)?NUM[w]:w)
+    .replace(/\bmedia hora\b/g,'0.5 horas').replace(/\buna? hora y media\b/g,'1.5 horas').replace(/\buna hora\b/g,'1 hora')
+    .replace(/(\d+) y medio/g,'$1.5').replace(/(\d),(\d)/g,'$1.$2');
+}
+function interpretar(texto){
+  const out=new Map(), t=preparar(texto);
+  const frases=t.split(/\.(?!\d)|[,;!?\n]|\b(?:y|pero|luego|despues|aunque|tambien)\b/);
+  const reglas=[...REGLAS];
+  for(const [c,e] of Object.entries(db.cats))if(!reglas.some(r=>r[0]===c))
+    reglas.push([c,e,new RegExp('\\b'+norm(c).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'\\b')]);
+  for(const f of frases){
+    const futuro=/\b(voy a|vamos a|tengo que|manana|ayer|quiero|queria|que viene)\b/.test(f.replace(/\b(por|esta|de) la manana\b|\besta manana\b/g,''));
+    if(futuro)continue;
+    const hallados=reglas.map(([c,e,re])=>[c,e,f.match(re)]).filter(x=>x[2]);
+    const libre=f.match(/\b(?:he hecho|hice) (\d+) ([a-zñ]{4,})/);
+    if(libre&&!hallados.length&&!/^(horas?|minutos?|kilometros?|cosas|veces)$/.test(libre[2]))
+      hallados.push([libre[2][0].toUpperCase()+libre[2].slice(1),'⭐',libre]);
+    for(const [c,e,m] of hallados){
+      if(/\b(no|ni|sin|nunca|tampoco)\b/.test(f.slice(0,m.index))||/\bno (he ido|fui|he podido|pude)\b/.test(f))continue;
+      let v=null,u='',q;
+      if(['Flexiones','Abdominales','Sentadillas','Dominadas'].includes(c)||e==='⭐'){
+        if(q=f.match(/(\d+) /)){v=+q[1];u='rep'}
+      }else if(q=f.match(/([\d.]+) ?(km|kilometros?)\b/)){v=+q[1];u='km'}
+      else if(q=f.match(/([\d.]+) ?(horas?|minutos?)\b/)){v=q[2][0]==='m'?Math.round(q[1]/6)/10:+q[1];u='h'}
+      out.set(c,{c,e,n:1,v,u});
+    }
+  }
+  const ex=out.get('Exámenes'), nota=t.match(/\b(?:sacado|saque|nota(?: es| ha sido| de)?) (?:un |una )?(10|\d(?:\.\d+)?)\b/);
+  if(ex&&nota){ex.v=+nota[1];ex.u='nota'}
+  return [...out.values()];
+}
+
+let borrador='', quitadas=new Set(), extras=[], rec=null, oyendo=false;
+try{borrador=localStorage.getItem(KEY+'.borrador')||''}catch(e){}
+function guardaBorrador(){try{localStorage.setItem(KEY+'.borrador',borrador)}catch(e){}}
+const detectadas=()=>[...interpretar(borrador).filter(x=>!quitadas.has(x.c)),...extras];
+const etiqueta=x=>`${esc(x.e||db.cats[x.c]||'⭐')} ${esc(x.c)}${x.v!=null?' · '+fmt(x.v)+' '+esc(x.u):''}`;
+function pintaDetectado(){
+  const box=$('detectado');if(!box)return;
+  const l=detectadas();
+  box.innerHTML=(l.map(x=>`<button class="chip" data-a="quitar" data-c="${esc(x.c)}">${etiqueta(x)} ✕</button>`).join('')||'<span class="sub">Aún no he detectado actividades.</span>')+'<button class="chip" data-a="anadir">+ Añadir</button>';
+  $('guardar').disabled=!borrador.trim()&&!l.length;
+}
+function parar(){oyendo=false;rec?.stop();const b=$('mic');if(b){b.classList.remove('on');b.innerHTML='🎙️<span>Escuchar</span>'}}
+function escuchar(){
+  if(oyendo)return parar();
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR)return toast('Usa el micrófono del teclado en el cuadro de texto');
+  oyendo=true;$('mic').classList.add('on');$('mic').innerHTML='⏹️<span>Parar</span>';
+  const nueva=()=>{
+    rec=new SR();rec.lang='es-ES';rec.interimResults=false;rec.continuous=false;
+    rec.onresult=e=>{
+      for(let i=e.resultIndex;i<e.results.length;i++)if(e.results[i].isFinal)borrador=(borrador+' '+e.results[i][0].transcript.trim()+'.').trim();
+      guardaBorrador();if($('texto'))$('texto').value=borrador;pintaDetectado();
+    };
+    rec.onerror=e=>{if(e.error!=='no-speech'){parar();toast(e.error==='not-allowed'?'Da permiso al micrófono':e.error==='network'?'Para escuchar necesitas internet':'El micrófono se ha parado')}};
+    rec.onend=()=>{if(oyendo)nueva()};
+    rec.start();
+  };
+  nueva();
+}
+function guardarHoy(){
+  parar();
+  const r=detectadas();
+  merge({d:hoy(),r,nota:borrador.trim()});
+  if(!save()){delete db.days[hoy()];return}
+  borrador='';extras=[];quitadas.clear();guardaBorrador();toast('Día guardado');render();
 }
 
 const views={
 inicio(){
   const s=stats(hoy().slice(0,7));
   const names=Object.keys(db.cats);
-  return `<h2>Apuntar</h2><div class="card">
-  <button class="pri wide" data-a="copiar">1. Copiar instrucciones para Claude</button>
-  <p class="sub" style="margin-top:8px">Pégalas en el chat, cuenta tu día por voz y copia el código que recibas.</p>
-  <textarea id="code" rows="3" placeholder="2. Pega aquí el código"></textarea>
-  <button class="wide" data-a="guardar">3. Guardar</button></div>
+  const d=db.days[hoy()];
+  const hoyHtml=d?`<div class="card center"><div class="big">🔒</div><b>Día guardado</b><p class="sub">Vuelve mañana para contarme otro.</p><p>${d.r.map(x=>`<span class="chip">${etiqueta(x)}</span>`).join('')}</p></div>`
+  :`<div class="card center"><button id="mic" class="mic" data-a="escuchar">🎙️<span>Escuchar</span></button>
+  <textarea id="texto" rows="4" placeholder="Aquí aparecerá lo que digas">${esc(borrador)}</textarea>
+  <div id="detectado"></div><button id="guardar" class="pri wide" data-a="guardar">Guardar el día</button></div>`;
+  return `<h2>Hoy</h2>${hoyHtml}
   <h2>Este mes</h2><div class="grid">${names.map(n=>`<div class="card"><div>${esc(db.cats[n])} ${esc(n)}</div><div class="big">${fmt(s.c[n]?.veces||0)}</div><div class="sub">${s.c[n]?esc(valores(s.c[n])):'veces'}</div></div>`).join('')}</div>`;
 },
 stats(){
@@ -103,7 +164,9 @@ wrapped(){
 const TITLES={inicio:['Mi Diario',()=>fecha(hoy())],stats:['Estadísticas',()=>'Tus números'],diario:['Diario',()=>'Tus apuntes'],wrapped:['Wrapped',()=>'Del mes o del año']};
 function render(){
   $('title').textContent=TITLES[tab][0];$('subtitle').textContent=TITLES[tab][1]();
+  if(oyendo)parar();
   $('main').innerHTML=views[tab]();
+  pintaDetectado();
   $('nav').innerHTML=[['inicio','➕','Inicio'],['stats','📊','Datos'],['diario','📖','Diario'],['wrapped','✨','Wrapped']].map(([k,i,l])=>`<button data-tab="${k}" class="${k===tab?'on':''}"><span>${i}</span>${l}</button>`).join('');
 }
 
@@ -139,12 +202,16 @@ document.addEventListener('click',async e=>{
   const b=e.target.closest('button');if(!b)return;
   if(b.dataset.tab){tab=b.dataset.tab;render();scrollTo(0,0)}
   const a=b.dataset.a;
-  if(a==='copiar'){try{await navigator.clipboard.writeText(instrucciones());toast('Copiado. Pégalo en el chat.')}catch(e){$('code').value=instrucciones();toast('Copia el texto del cuadro')}}
-  if(a==='guardar')importar($('code').value);
+  if(a==='escuchar')escuchar();
+  if(a==='guardar')guardarHoy();
+  if(a==='quitar'){quitadas.add(b.dataset.c);extras=extras.filter(x=>x.c!==b.dataset.c);pintaDetectado()}
+  if(a==='anadir'){const n=prompt('Nombre de la actividad')?.trim();if(n&&n!=='__proto__'){const c=Object.keys(db.cats).find(k=>norm(k)===norm(n))||n;if(!detectadas().some(x=>x.c===c))extras.push({c,e:db.cats[c]||'⭐',n:1,v:null,u:''});pintaDetectado()}}
   if(a==='borrar'&&confirm('¿Borrar este día?')){delete db.days[b.dataset.d];save();render()}
   if(a==='wrapped')wrapped($('cat').value);
   if(a==='exportar'){const l=document.createElement('a');l.href=URL.createObjectURL(new Blob([JSON.stringify(db)],{type:'application/json'}));l.download='diario-'+hoy()+'.json';l.click()}
 });
+document.addEventListener('input',e=>{if(e.target.id==='texto'){borrador=e.target.value;guardaBorrador();pintaDetectado()}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)parar();else render()});
 document.addEventListener('change',async e=>{
   if(e.target.id==='periodo'){periodo=e.target.value;if(tab==='stats')render()}
   if(e.target.id==='file'&&e.target.files[0]){
