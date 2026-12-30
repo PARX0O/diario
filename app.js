@@ -102,13 +102,53 @@ function interpretar(texto){
 let borrador='', quitadas=new Set(), extras=[], rec=null, oyendo=false;
 try{borrador=localStorage.getItem(KEY+'.borrador')||''}catch(e){}
 function guardaBorrador(){try{localStorage.setItem(KEY+'.borrador',borrador)}catch(e){}}
-const detectadas=()=>[...interpretar(borrador).filter(x=>!quitadas.has(x.c)),...extras];
+const KIA=KEY+'.groq';
+function clave(){try{return localStorage.getItem(KIA)||''}catch(e){return ''}}
+let ia=null, pensando=false, aviso='';
+const alDia=()=>ia&&ia.texto===borrador.trim();
+const detectadas=()=>[...(alDia()?ia.lista:interpretar(borrador)).filter(x=>!quitadas.has(x.c)),...extras];
+
+async function pedir(modelo,texto){
+  const corte=new AbortController(), t=setTimeout(()=>corte.abort(),20000);
+  try{
+    return await fetch('https://api.groq.com/openai/v1/chat/completions',{method:'POST',signal:corte.signal,
+      headers:{Authorization:'Bearer '+clave(),'Content-Type':'application/json'},
+      body:JSON.stringify({model:modelo,temperature:0,reasoning_effort:'low',response_format:{type:'json_object'},messages:[
+        {role:'system',content:`Extraes las actividades de un diario personal dictado por voz en español. Hoy es ${hoy()}. Responde solo JSON: {"actividades":[{"c":"Categoría","e":"emoji","v":null,"u":""}]}.
+Incluye solo lo que la persona dice que HA HECHO hoy. Excluye negaciones, planes futuros y cosas de otros días. No inventes.
+Usa estas categorías si encajan: ${Object.keys(db.cats).join(', ')}. Si no, crea una corta (p. ej. Flexiones, Correr, Cine).
+"v" es una cantidad opcional y "u" su unidad: "rep", "km", "h" (pasa los minutos a horas) o "nota" para la nota de un examen.`},
+        {role:'user',content:texto}]})});
+  }finally{clearTimeout(t)}
+}
+async function analizar(){
+  const texto=borrador.trim();
+  if(!clave()||!texto||pensando||alDia())return;
+  pensando=true;aviso='';pintaDetectado();
+  try{
+    let r=await pedir('openai/gpt-oss-120b',texto);
+    if(r.status===404||r.status===429)r=await pedir('openai/gpt-oss-20b',texto);
+    if(!r.ok)throw new Error(r.status===401?'clave incorrecta':r.status===429?'límite gratuito alcanzado':'error '+r.status);
+    const j=JSON.parse((await r.json()).choices[0].message.content), lista=new Map();
+    for(const x of j.actividades){
+      let c=String(x?.c||'').trim().slice(0,30);
+      if(!c||c==='__proto__')continue;
+      c=Object.keys(db.cats).find(k=>norm(k)===norm(c))||c[0].toUpperCase()+c.slice(1);
+      const v=x.v!=null&&x.v!==''&&isFinite(+x.v)?+x.v:null;
+      lista.set(c,{c,e:db.cats[c]||String(x.e||'⭐').slice(0,8),n:1,v,u:v==null?'':String(x.u||'').slice(0,8)});
+    }
+    ia={texto,lista:[...lista.values()]};
+  }catch(e){
+    aviso='Sin IA ('+(/^(clave|límite|error)/.test(e.message)?e.message:'no hay conexión con Groq')+'). Uso palabras clave.';
+  }
+  pensando=false;pintaDetectado();
+}
 const etiqueta=x=>`${esc(x.e||db.cats[x.c]||'⭐')} ${esc(x.c)}${x.v!=null?' · '+fmt(x.v)+' '+esc(x.u):''}`;
 function pintaDetectado(){
   const box=$('detectado');if(!box)return;
   const l=detectadas();
-  box.innerHTML=(l.map(x=>`<button class="chip" data-a="quitar" data-c="${esc(x.c)}">${etiqueta(x)} ✕</button>`).join('')||'<span class="sub">Aún no he detectado actividades.</span>')+'<button class="chip" data-a="anadir">+ Añadir</button>';
-  $('guardar').disabled=!borrador.trim()&&!l.length;
+  box.innerHTML=`<p class="sub">${pensando?'Pensando…':aviso||(alDia()?'Analizado con IA':'')}</p>`+(l.map(x=>`<button class="chip" data-a="quitar" data-c="${esc(x.c)}">${etiqueta(x)} ✕</button>`).join('')||'<span class="sub">Aún no he detectado actividades.</span>')+'<button class="chip" data-a="anadir">+ Añadir</button>';
+  $('guardar').disabled=pensando||(!borrador.trim()&&!l.length);
 }
 function parar(){oyendo=false;rec?.stop();const b=$('mic');if(b){b.classList.remove('on');b.innerHTML='🎙️<span>Escuchar</span>'}}
 function escuchar(){
@@ -123,17 +163,19 @@ function escuchar(){
       guardaBorrador();if($('texto'))$('texto').value=borrador;pintaDetectado();
     };
     rec.onerror=e=>{if(e.error!=='no-speech'){parar();toast(e.error==='not-allowed'?'Da permiso al micrófono':e.error==='network'?'Para escuchar necesitas internet':'El micrófono se ha parado')}};
-    rec.onend=()=>{if(oyendo)nueva()};
+    rec.onend=()=>{if(oyendo)nueva();else analizar()};
     rec.start();
   };
   nueva();
 }
-function guardarHoy(){
+async function guardarHoy(){
   parar();
+  // primero se analiza y se enseña; la segunda pulsación guarda
+  if(clave()&&borrador.trim()&&!alDia()&&!aviso){await analizar();if(alDia())toast('Revisa y pulsa Guardar otra vez');return}
   const r=detectadas();
   merge({d:hoy(),r,nota:borrador.trim()});
   if(!save()){delete db.days[hoy()];return}
-  borrador='';extras=[];quitadas.clear();guardaBorrador();toast('Día guardado');render();
+  borrador='';ia=null;aviso='';extras=[];quitadas.clear();guardaBorrador();toast('Día guardado');render();
 }
 
 const views={
@@ -145,7 +187,8 @@ inicio(){
   :`<div class="card center"><button id="mic" class="mic" data-a="escuchar">🎙️<span>Escuchar</span></button>
   <textarea id="texto" rows="4" placeholder="Aquí aparecerá lo que digas">${esc(borrador)}</textarea>
   <div id="detectado"></div><button id="guardar" class="pri wide" data-a="guardar">Guardar el día</button></div>`;
-  return `<h2>Hoy</h2>${hoyHtml}
+  const iaHtml=clave()?'':`<div class="card"><b>Activar IA (Groq)</b><p class="sub">Pega tu clave. Se guarda solo en este móvil.</p><input id="clave" type="password" placeholder="gsk_..." autocomplete="off"><button class="wide" data-a="activar">Activar</button></div>`;
+  return `<h2>Hoy</h2>${hoyHtml}${iaHtml}
   <h2>Este mes</h2><div class="grid">${names.map(n=>`<div class="card"><div>${esc(db.cats[n])} ${esc(n)}</div><div class="big">${fmt(s.c[n]?.veces||0)}</div><div class="sub">${s.c[n]?esc(valores(s.c[n])):'veces'}</div></div>`).join('')}</div>`;
 },
 stats(){
@@ -158,6 +201,7 @@ diario(){
 },
 wrapped(){
   return `<h2>Tu resumen</h2><div class="card">${selector()}<select id="cat" aria-label="Categoría"><option value="">Todo</option>${Object.keys(db.cats).map(c=>`<option>${esc(c)}</option>`).join('')}</select><button class="pri wide" data-a="wrapped">Ver mi Wrapped</button></div>
+  ${clave()?'<h2>Inteligencia artificial</h2><div class="card"><p class="sub">IA activada. Lo que dictas se envía a Groq.</p><button class="wide" data-a="olvidar">Borrar mi clave de este móvil</button></div>':''}
   <h2>Copia de seguridad</h2><div class="card"><p class="sub">Tus datos solo están en este móvil. Haz una copia de vez en cuando.</p><button class="wide" data-a="exportar">Descargar copia</button><label class="sub">Restaurar copia<input type="file" id="file" accept=".json,application/json"></label></div>`;
 }};
 
@@ -203,6 +247,8 @@ document.addEventListener('click',async e=>{
   if(b.dataset.tab){tab=b.dataset.tab;render();scrollTo(0,0)}
   const a=b.dataset.a;
   if(a==='escuchar')escuchar();
+  if(a==='activar'){const k=$('clave').value.trim();if(!k.startsWith('gsk_'))return toast('La clave empieza por gsk_');try{localStorage.setItem(KIA,k)}catch(e){return toast('No se ha podido guardar')}toast('IA activada');render();analizar()}
+  if(a==='olvidar'){localStorage.removeItem(KIA);ia=null;render()}
   if(a==='guardar')guardarHoy();
   if(a==='quitar'){quitadas.add(b.dataset.c);extras=extras.filter(x=>x.c!==b.dataset.c);pintaDetectado()}
   if(a==='anadir'){const n=prompt('Nombre de la actividad')?.trim();if(n&&n!=='__proto__'){const c=Object.keys(db.cats).find(k=>norm(k)===norm(n))||n;if(!detectadas().some(x=>x.c===c))extras.push({c,e:db.cats[c]||'⭐',n:1,v:null,u:''});pintaDetectado()}}
@@ -210,7 +256,7 @@ document.addEventListener('click',async e=>{
   if(a==='wrapped')wrapped($('cat').value);
   if(a==='exportar'){const l=document.createElement('a');l.href=URL.createObjectURL(new Blob([JSON.stringify(db)],{type:'application/json'}));l.download='diario-'+hoy()+'.json';l.click()}
 });
-document.addEventListener('input',e=>{if(e.target.id==='texto'){borrador=e.target.value;guardaBorrador();pintaDetectado()}});
+document.addEventListener('input',e=>{if(e.target.id==='texto'){borrador=e.target.value;aviso='';guardaBorrador();pintaDetectado()}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)parar();else render()});
 document.addEventListener('change',async e=>{
   if(e.target.id==='periodo'){periodo=e.target.value;if(tab==='stats')render()}
